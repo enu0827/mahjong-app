@@ -1,7 +1,6 @@
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import HttpResponse
 from django.db.models import Sum, Count, Avg
-from datetime import date as dt_date
 from .models import Game, Result, Season, Player
 from .forms import GameResultForm
 import json
@@ -18,13 +17,33 @@ UMA = {
     4: -30,
 }
 
+DAY_START = time(4, 0)
+
+
+def current_game_date():
+    """日本時間の午前4時を境に対局日を切り替える。"""
+    now = timezone.localtime()
+    if now.time() < DAY_START:
+        return now.date() - timedelta(days=1)
+    return now.date()
+
+
+def games_for_day(target_date):
+    """登録日時が当日4時以上、翌日4時未満の対局を取得する。"""
+    start = timezone.make_aware(datetime.combine(target_date, DAY_START))
+    return Game.objects.filter(
+        created_at__gte=start,
+        created_at__lt=start + timedelta(days=1),
+    )
+
+
 @login_required
 def home(request):
-    today = dt_date.today()
+    games = games_for_day(current_game_date())
 
     today_results = (
         Result.objects
-        .filter(game__date=today)
+        .filter(game__in=games)
         .values("player__name")
         .annotate(
             total_profit=Sum("profit"),
@@ -40,7 +59,7 @@ def home(request):
         player["money"] = player["total_profit"] * 50
         today_list.append(player)
 
-    today_game_count = Game.objects.filter(date=today).count()
+    today_game_count = games.count()
 
     return render(request, "mahjong/home.html", {
         "today_results": today_list,
@@ -238,6 +257,7 @@ def add_game(request):
 
     else:
         form = GameResultForm()
+        today = current_game_date()
 
         last_game = Game.objects.order_by("-id").first()
 
@@ -270,8 +290,8 @@ def add_game(request):
                 selected_season, created = Season.objects.get_or_create(
                     name=new_season_name,
                     defaults={
-                        "start_date":dt_date.today(),
-                        "end_date": dt_date.today(),
+                        "start_date": today,
+                        "end_date": today,
                     }
                 )
                    
@@ -300,8 +320,8 @@ def add_game(request):
                     result.player
                 )
 
-        # 日付は当日
-        form.fields["date"].initial = dt_date.today()
+        # 午前4時までは前日を初期表示
+        form.fields["date"].initial = today
 
     return render(
         request,
@@ -717,46 +737,15 @@ def player_detail(request, player_id):
 
 @login_required
 def daily_summary(request):
-    # 日本時間の現在日時
-    now = timezone.localtime()
-
-    # 表示する日付を取得
     date_str = request.GET.get("date")
-
+    target_date = current_game_date()
     if date_str:
         try:
-            target_date = datetime.strptime(
-                date_str, "%Y-%m-%d"
-            ).date()
+            target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
         except ValueError:
-            target_date = now.date()
-    else:
-        # 午前4時までは前日扱い
-        target_date = now.date()
+            pass  # 無効な日付は現在の対局日で表示する
 
-        if now.time() < time(4, 0):
-            target_date -= timedelta(days=1)
-
-    # 指定日の午前4時
-    start = timezone.make_aware(
-        datetime.combine(target_date, time(4, 0)),
-        timezone.get_current_timezone()
-    )
-
-    # 翌日の午前4時
-    end = timezone.make_aware(
-        datetime.combine(
-            target_date + timedelta(days=1),
-            time(4, 0)
-        ),
-        timezone.get_current_timezone()
-    )
-
-    # 登録日時で対局を取得
-    games = Game.objects.filter(
-        created_at__gte=start,
-        created_at__lt=end
-    )
+    games = games_for_day(target_date)
 
     results = Result.objects.filter(
         game__in=games
